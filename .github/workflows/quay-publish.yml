@@ -1,0 +1,188 @@
+name: Publish Docker image (Quay.io)
+
+# 推送 main 即自动发布 goose 迁移镜像到 quay.io/levydotvip/goose。
+#
+# 多架构怎么来的：每个架构在自己的原生 runner 上构建（amd64 → ubuntu-latest，
+# arm64 → ubuntu-24.04-arm），各自 push 一个带 -amd64/-arm64 后缀的单架构 tag，
+# 最后用 `docker buildx imagetools create` 合成多架构 manifest。
+# 全程没有 qemu 模拟，交叉编译仍由 build-pg-goose.sh 的 GOARCH 完成。
+#
+# 需要仓库 secrets（robot 账号也可以，机器人名形如 levydotvip+ci）：
+#   QUAY_USERNAME / QUAY_TOKEN
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.agents/**'
+      - 'demo/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quay-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: quay.io/levydotvip/goose
+
+jobs:
+  # SBOM 扫描曾报「alpine 3.20 已 EOL」。这里在构建前把 Dockerfile 里的
+  # ALPINE_VERSION 拿去和 endoflife.date 对一遍，EOL 就直接失败，别把镜像发出去。
+  eol_guard:
+    name: Assert base image is not EOL
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check ALPINE_VERSION against endoflife.date
+        run: |
+          set -euo pipefail
+          versions=$(grep -h '^ARG ALPINE_VERSION=' Dockerfile.amd64 Dockerfile.arm64 \
+            | sed 's/.*=//' | sort -u)
+          if [ -z "${versions}" ]; then
+            echo "::error::Dockerfile 里没找到 ARG ALPINE_VERSION"; exit 1
+          fi
+          echo "Dockerfile ALPINE_VERSION: ${versions}"
+
+          curl -fsSL https://endoflife.date/api/v1/products/alpine -o /tmp/alpine.json
+
+          rc=0
+          for v in ${versions}; do
+            line=$(jq -r --arg v "$v" \
+              '.result.releases[] | select(.name == $v) | "\(.name) isEol=\(.isEol) eolFrom=\(.eolFrom)"' \
+              /tmp/alpine.json)
+            if [ -z "${line}" ]; then
+              echo "::error::alpine ${v} 在 endoflife.date 里查不到（版本号写错？）"; rc=1; continue
+            fi
+            echo "  ${line}"
+            if [ "$(echo "${line}" | grep -c 'isEol=true')" -gt 0 ]; then
+              echo "::error::alpine ${v} 已 EOL，请升级 Dockerfile 里的 ALPINE_VERSION"; rc=1
+            fi
+          done
+          exit ${rc}
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Alpine 支持周期"
+            echo '```'
+            jq -r '.result.releases[:6][] | "\(.name)\tEOL \(.eolFrom)\t\(if .isEol then "EOL" else "supported" end)"' /tmp/alpine.json 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Prepare tags
+    needs: [eol_guard]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Resolve date tag
+        id: version
+        run: |
+          # UTC 日期，例如 20261201；同日多次构建覆盖同一 tag。
+          VERSION=$(date -u +'%Y%m%d')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Publishing ${IMAGE}:${VERSION}"
+
+  build_single_arch:
+    name: Build & push (${{ matrix.arch }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+            dockerfile: Dockerfile.amd64
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            dockerfile: Dockerfile.arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Build & push single-arch
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: true
+          # 编译期没有 .git，版本号只能从外面传，否则镜像里 goose --version 永远是 dev
+          build-args: |
+            GOOSE_VERSION=${{ needs.prepare.outputs.version }}
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=goose-${{ matrix.arch }}
+          cache-to: type=gha,scope=goose-${{ matrix.arch }},mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Output digest
+        run: |
+          echo "### ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ env.IMAGE }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  create_manifests:
+    name: Create multi-arch manifests
+    needs: [prepare, build_single_arch]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Quay.io
+        uses: docker/login-action@v4
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Create & push manifests
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE}:${{ needs.prepare.outputs.version }}" \
+            "${IMAGE}:${{ needs.prepare.outputs.version }}-amd64" \
+            "${IMAGE}:${{ needs.prepare.outputs.version }}-arm64"
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            "${IMAGE}:${{ needs.prepare.outputs.version }}-amd64" \
+            "${IMAGE}:${{ needs.prepare.outputs.version }}-arm64"
+
+      - name: Manifest summary
+        run: |
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "${IMAGE}:${{ needs.prepare.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

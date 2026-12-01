@@ -1,6 +1,3 @@
-# check=skip=FromPlatformFlagConstDisallowed
-# syntax=docker/dockerfile:1
-# （上面那行关掉了 docker 对「FROM --platform 用常量」的告警：架构锁死是刻意的）
 # ============================================================
 # 通用 goose 迁移镜像 · linux/amd64
 #
@@ -21,7 +18,9 @@
 # ============================================================
 
 ARG GO_VERSION=1.26
-ARG ALPINE_VERSION=3.20
+# Alpine 每个 stable 分支支持约 2 年，EOL 后 SBOM 扫描会报高危；
+# 升级时同步 ./Dockerfile.arm64 与本文件的默认值（见 https://endoflife.date/alpine）。
+ARG ALPINE_VERSION=3.24
 
 # ---- Stage 1: 交叉编译 ----
 # --platform=$BUILDPLATFORM：编译始终跑在构建机原生架构上（不靠 qemu），

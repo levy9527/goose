@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
 
 # ---- Stage 2: 运行时镜像（无 Go、无依赖安装）----
 # 与 Stage 1 一致走 daocloud 镜像源，避免 docker hub 连不上
-FROM docker.m.daocloud.io/alpine:3.20
+FROM docker.m.daocloud.io/alpine:3.24
 # HTTPS 请求(拉 /posts)需要 CA 证书；这也是运行时唯一装的包
 RUN apk add --no-cache ca-certificates
 

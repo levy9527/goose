@@ -46,6 +46,9 @@ FROM --platform=linux/arm64 docker.m.daocloud.io/alpine:${ALPINE_VERSION}
 
 # 连 https 的库（含云上 PG）需要 CA 证书，这也是运行时唯一要装的包
 RUN apk add --no-cache ca-certificates
+# 基础镜像自带的 openssl 等包会滞后于 alpine 仓库，SBOM 扫描报 HIGH/CRITICAL；
+# 这里全量升一次取齐补丁包（不改 ALPINE_VERSION，只取 3.24 分支内的最新补丁）。
+RUN apk upgrade --no-cache
 
 COPY --from=build /src/bin/goose-linux-arm64 /usr/local/bin/goose
 
